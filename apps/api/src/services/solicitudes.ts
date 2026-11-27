@@ -5,6 +5,7 @@ import {
   aprobadorSolicitantes,
   bitacora,
   bodegas,
+  sapPostLines,
   solicitudLineas,
   solicitudes,
   sequences,
@@ -40,6 +41,7 @@ import {
   type ContableImputacion,
   type LineaSolicitud,
   type SolicitudEstado,
+  type SolicitudPostRow,
   type UserInfo,
 } from "@pidejusto/shared";
 import {
@@ -53,6 +55,7 @@ import { resolveTransaccion, allocateDocumentNumber } from "./maestros.js";
 import type { SapProvider } from "../sap/index.js";
 import { config } from "../config.js";
 import {
+  GatewayError,
   gatewayCompanyFor,
   getOrdenCompraDePedido,
   getPurchaseRequest,
@@ -776,6 +779,7 @@ export async function enviarASAP(
       tipoDocumento: r.tipoDocumento,
       docNum: r.docNum || "",
       companyDb: r.companyDb || "",
+      sapIdempotencyKey: r.sapIdempotencyKey || "",
       requiredDate: r.requiredDate,
       lines: r.lines.map((l) => ({
         ...l,
@@ -809,38 +813,200 @@ export async function enviarASAP(
   const ctx = await getContableContext(db, reqs[0].emp);
   const ctaName = new Map(Object.entries(ctx.cta));
   const rows = filasPost(cons, user.nombre, "Consolidado bodega", ctaName);
-  const result = await sap.postSolicitudCompra(rows, { companyDbByEmpresa });
+  const groups = new Map<string, SolicitudPostRow[]>();
+  for (const row of rows) {
+    const key = [
+      row.Empresa,
+      row.WarehouseCode,
+      row.DocNum || "",
+      row.ObjetoSap || "PurchaseRequests",
+      row.DocType || "",
+    ].join("|");
+    const list = groups.get(key) || [];
+    list.push(row);
+    groups.set(key, list);
+  }
 
-  for (const r of reqs) {
-    const posted = result.documents.find((d) => d.origenes.includes(r.id));
-    const sapDoc = posted?.sapDocNum || result.docNums[r.emp] || "";
-    await db
-      .update(solicitudes)
-      .set({
-        estado: "Enviada a SAP",
-        docNum: r.docNum || posted?.docNum || sapDoc,
-        sapDocNum: sapDoc,
-        companyDb: posted?.companyDb || companyDbByEmpresa[r.emp] || "",
-        sentAt: new Date(),
-      })
-      .where(eq(solicitudes.id, r.id));
-    await db.insert(bitacora).values({
-      solicitudId: r.id,
-      userName: user.nombre,
-      accion: "Enviada a SAP",
-      detalle: [
-        r.tipoDocumento,
-        r.docNum || posted?.docNum,
-        r.bodega ? `bodega ${r.bodega}` : "",
-        posted?.companyDb ? `CompanyDB ${posted.companyDb}` : "",
-        sapDoc && sapDoc !== r.docNum ? `SAP ${sapDoc}` : "",
-      ]
+  const docNums: Record<string, string> = {};
+  const documents: {
+    empresa: string;
+    bodega: string;
+    tipoDocumento: string;
+    docNum: string;
+    sapDocNum: string;
+    companyDb: string;
+    origenes: string[];
+  }[] = [];
+  const errores: string[] = [];
+  let lastGateway: GatewayError | null = null;
+  const porId = new Map(reqs.map((r) => [r.id, r]));
+
+  for (const group of groups.values()) {
+    const head = group[0];
+    const origenes = [
+      ...new Set(
+        group.flatMap((row) =>
+          row.SolicitudesOrigen.split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        ),
+      ),
+    ];
+    const etiqueta = origenes.join(", ") || head.Empresa;
+    const servicio = head.DocType === "dDocument_Service";
+    const warehouse = (head.WarehouseCode || "").slice(0, 8);
+    if (!servicio && !warehouse) {
+      errores.push(`${etiqueta}: la solicitud no tiene bodega para SAP`);
+      continue;
+    }
+
+    const claves = [
+      ...new Set(origenes.map((id) => porId.get(id)?.sapIdempotencyKey || "").filter(Boolean)),
+    ];
+    const idem = claves.length === 1 ? claves[0] : randomUUID();
+    if (claves.length !== 1) {
+      await db
+        .update(solicitudes)
+        .set({ sapIdempotencyKey: idem })
+        .where(inArray(solicitudes.id, origenes));
+      for (const id of origenes) {
+        const actual = porId.get(id);
+        if (actual) actual.sapIdempotencyKey = idem;
+      }
+    }
+
+    const requiredDate =
+      group
+        .map((row) => String(row.RequiredDate || "").slice(0, 10))
         .filter(Boolean)
-        .join(" · "),
+        .sort()[0] || hoyGuatemala();
+    const company = gatewayCompanyFor(head.Empresa);
+    const body = documentoPurchaseRequest({
+      servicio,
+      docDate: head.DocDate || hoyGuatemala(),
+      requiredDate,
+      comments: `Consolidado bodega · ${origenes.join(", ")}`,
+      externalRef: origenes.join(","),
+      warehouse,
+      lines: group.map((row) => ({
+        code: row.ItemCode,
+        name: row.ItemDescription,
+        qty: row.Quantity,
+        price: row.UnitPrice_Q,
+        ct: imputacionDeFila(row),
+      })),
+    });
+
+    let doc;
+    try {
+      doc = await postPurchaseRequest(company, body, idem);
+      if (!doc.docNum || !doc.docDate || !doc.docTime) {
+        try {
+          const leido = await getPurchaseRequest(company, doc);
+          if (leido) doc = { ...doc, ...leido, docNum: leido.docNum || doc.docNum };
+        } catch {
+          /* El número ya quedó creado; la fecha se completa en seguimiento. */
+        }
+      }
+    } catch (e) {
+      if (e instanceof GatewayError) lastGateway = e;
+      errores.push(`${etiqueta}: ${(e as Error).message}`);
+      continue;
+    }
+    if (!doc.docNum) {
+      errores.push(`${etiqueta}: SAP no devolvió el número de solicitud de pedido`);
+      continue;
+    }
+
+    for (const id of origenes) {
+      const r = porId.get(id);
+      await db
+        .update(solicitudes)
+        .set({
+          estado: "Enviada a SAP",
+          docNum: r?.docNum || doc.docNum,
+          sapDocNum: doc.docNum,
+          sapDocEntry: doc.docEntry,
+          sapDocDate: doc.docDate || null,
+          sapDocTime: doc.docTime || null,
+          companyDb: r?.companyDb || companyDbByEmpresa[head.Empresa] || company,
+          sentAt: new Date(),
+        })
+        .where(eq(solicitudes.id, id));
+      await db.insert(bitacora).values({
+        solicitudId: id,
+        userName: user.nombre,
+        accion: "Enviada a SAP",
+        detalle: [
+          r?.tipoDocumento,
+          `Solicitud de pedido ${doc.docNum}`,
+          r?.bodega ? `bodega ${r.bodega}` : "",
+          `X-Company ${company}`,
+          doc.docDate ? `creada en SAP ${doc.docDate}${doc.docTime ? ` ${doc.docTime}` : ""}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      });
+    }
+    for (const row of group) {
+      row.DocNum = doc.docNum;
+      await db.insert(sapPostLines).values({
+        docNum: doc.docNum,
+        empresa: row.Empresa,
+        bodegaCodigo: row.Bodega || row.WarehouseCode,
+        tipoDocumento: row.TipoDocumento || "",
+        numeroDocumento: doc.docNum,
+        companyDb: company,
+        payload: row,
+      });
+    }
+    docNums[head.Empresa] = docNums[head.Empresa]
+      ? `${docNums[head.Empresa]}, ${doc.docNum}`
+      : doc.docNum;
+    documents.push({
+      empresa: head.Empresa,
+      bodega: head.Bodega || head.WarehouseCode,
+      tipoDocumento: head.TipoDocumento || "",
+      docNum: doc.docNum,
+      sapDocNum: doc.docNum,
+      companyDb: company,
+      origenes,
     });
   }
 
-  return { ...result, rows, consolidado: cons };
+  if (!documents.length) {
+    if (lastGateway && errores.length === 1) throw lastGateway;
+    throw Object.assign(new Error(errores.join(" · ") || "SAP no confirmó la solicitud de pedido"), {
+      status: lastGateway?.status || 502,
+    });
+  }
+
+  return { ok: true, docNums, documents, rows, consolidado: cons, errores };
+}
+
+function imputacionDeFila(row: SolicitudPostRow): ContableImputacion {
+  return {
+    cta: row.AccountCode,
+    d1: row.CostingCode,
+    d2: row.CostingCode2,
+    d3: row.CostingCode3,
+    d4: row.CostingCode4,
+    d5: row.CostingCode5,
+    proy: row.ProjectCode,
+    depN: "",
+    subN: "",
+    ubiN: "",
+    linN: "",
+    prodN: "",
+    proyN: "",
+    detalle: row.DetalleCompra,
+    placa: row.PlacaVehiculo,
+    obraProc: row.ObraEnProceso,
+    obraEsp: row.NoObraEspecifica,
+    tipoDoc: row.TipoDocRespaldo,
+    ok: true,
+    validacion: row.Validacion,
+  };
 }
 
 function hoyGuatemala() {
@@ -863,6 +1029,64 @@ function camposLinea(ct: ContableImputacion) {
   };
 }
 
+/** Texto libre de la línea. SAP limita FreeText a 100 caracteres. */
+function textoLibre(l: { just?: string; ct: ContableImputacion }) {
+  const ct = l.ct;
+  return [
+    ct.detalle,
+    l.just,
+    ct.placa ? `Placa ${ct.placa}` : "",
+    ct.obraProc ? `Obra ${ct.obraProc}` : "",
+    ct.obraEsp ? `Obra específica ${ct.obraEsp}` : "",
+    ct.tipoDoc ? `Respaldo ${ct.tipoDoc}` : "",
+  ]
+    .map((s) => String(s || "").trim())
+    .filter(Boolean)
+    .join(" · ")
+    .slice(0, 100);
+}
+
+/**
+ * Documento de SAP B1 Service Layer: entidad PurchaseRequests.
+ * En la cabecera la fecha requerida se llama RequriedDate (así está en SAP).
+ */
+function documentoPurchaseRequest(input: {
+  servicio: boolean;
+  docDate: string;
+  requiredDate: string;
+  comments: string;
+  externalRef: string;
+  warehouse: string;
+  lines: { code: string; name: string; qty: number; price: number; just?: string; ct: ContableImputacion }[];
+}): Record<string, unknown> {
+  return {
+    DocType: input.servicio ? "dDocument_Service" : "dDocument_Items",
+    DocDate: input.docDate,
+    DocDueDate: input.requiredDate,
+    RequriedDate: input.requiredDate,
+    Comments: input.comments.slice(0, 254),
+    NumAtCard: input.externalRef.slice(0, 100),
+    DocumentLines: input.lines.map((l) => {
+      const libre = textoLibre(l);
+      const line: Record<string, unknown> = {
+        Quantity: l.qty,
+        RequiredDate: input.requiredDate,
+        ...camposLinea(l.ct),
+        ...(libre ? { FreeText: libre } : {}),
+      };
+      if (input.servicio) {
+        line.ItemDescription = l.name.slice(0, 100);
+        line.UnitPrice = l.price || 0;
+      } else {
+        line.ItemCode = l.code.trim();
+        line.WarehouseCode = input.warehouse;
+        if (l.price > 0) line.UnitPrice = l.price;
+      }
+      return line;
+    }),
+  };
+}
+
 export async function enviarSolicitudSap(db: Db, user: UserInfo, id: string) {
   const req = await getSolicitud(db, id);
   if (!req) throw Object.assign(new Error("No encontrada"), { status: 404 });
@@ -880,6 +1104,9 @@ export async function enviarSolicitudSap(db: Db, user: UserInfo, id: string) {
     throw Object.assign(new Error("No puede enviar esta solicitud a SAP"), { status: 403 });
   }
   if (!req.lines.length) throw bad("La solicitud no tiene líneas");
+  if (req.lines.some((l) => !(Number(l.qty) > 0))) {
+    throw bad("Cada línea debe tener cantidad mayor que cero");
+  }
 
   const [bodega] = await db
     .select()
@@ -900,41 +1127,30 @@ export async function enviarSolicitudSap(db: Db, user: UserInfo, id: string) {
       .where(eq(solicitudes.id, id));
   }
 
-  const externalRef = req.id.slice(0, 100);
-  const comments = `PideJusto ${req.id} · ${req.solicitanteNombre}`.slice(
-    0,
-    Math.max(0, 254 - externalRef.length),
-  );
   const requiredDate = String(req.requiredDate || hoyGuatemala()).slice(0, 10);
-  const body = servicio
-    ? {
-        DocType: "dDocument_Service",
-        DocDate: hoyGuatemala(),
-        RequriedDate: requiredDate,
-        Comments: comments,
-        NumAtCard: externalRef,
-        DocumentLines: req.lines.map((l) => ({
-          ItemDescription: l.name,
-          Quantity: l.qty,
-          UnitPrice: l.price || 0,
-          RequiredDate: requiredDate,
-          ...camposLinea(l.ct as ContableImputacion),
-        })),
-      }
-    : {
-        requiredDate,
-        externalRef,
-        comments,
-        lines: req.lines.map((l) => ({
-          itemCode: l.code,
-          quantity: l.qty,
-          warehouse,
-          requiredDate,
-        })),
-      };
+  const comments = [`PideJusto ${req.id}`, req.solicitanteNombre, req.comentario]
+    .map((s) => String(s || "").trim())
+    .filter(Boolean)
+    .join(" · ");
+  const body = documentoPurchaseRequest({
+    servicio,
+    docDate: hoyGuatemala(),
+    requiredDate,
+    comments,
+    externalRef: req.id,
+    warehouse,
+    lines: req.lines.map((l) => ({
+      code: l.code,
+      name: l.name,
+      qty: l.qty,
+      price: l.price,
+      just: l.just,
+      ct: l.ct as ContableImputacion,
+    })),
+  });
 
-  let doc = await postPurchaseRequest(company, body, idem, servicio);
-  if (!doc.docDate || !doc.docTime) {
+  let doc = await postPurchaseRequest(company, body, idem);
+  if (!doc.docNum || !doc.docDate || !doc.docTime) {
     try {
       const leido = await getPurchaseRequest(company, doc);
       if (leido) doc = { ...doc, ...leido, docNum: leido.docNum || doc.docNum };

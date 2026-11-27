@@ -784,7 +784,7 @@ function render(){
   const sel=Object.keys(grp).map(r=>`<optgroup label="${esc(r)}">`+grp[r].map(x=>`<option value="${x.id}" ${x.id===S.user?'selected':''}>${esc(x.nombre)} · ${esc(x.emp)}</option>`).join('')+'</optgroup>').join('');
   const pend=PJ.pendientesDe(S,u).length,apr=S.reqs.filter(r=>r.estado==='Aprobada').length;
   const bd={aprobar:pend,bodega:apr};
-  $('#app').innerHTML=`<header class="top"><div class="in"><div class="brand"><img src="${LOGO}" alt="Grupo M.E.M.E."><span class="sep"></span><div class="t">PideJusto<small>Cada proceso cuenta · solicitud de materiales</small></div></div>
+  $('#app').innerHTML=`<header class="top"><div class="in"><div class="brand"><img src="${LOGO}" alt="Grupo M.E.M.E."><span class="sep"></span><div class="t">PideJusto<small>Cada proceso cuenta · solicitud de compra</small></div></div>
   <div class="who"><span class="src">${ic('db')} ${esc(api.label)}</span><span class="src" id="clst">Claude: ${esc(Claude.status)}</span>
   <select data-chg="user" aria-label="Usuario">${sel}</select><button class="tg" data-act="theme" title="Tema claro/oscuro">${ic('moon')}</button></div></div></header>
   <nav class="tabs"><div class="in">${tabs.map(t=>`<button class="tab ${t.id===ui.tab?'on':''}" data-act="tab" data-id="${t.id}">${ic(t.i)}${t.t}${bd[t.id]?`<span class="bdg">${bd[t.id]}</span>`:''}</button>`).join('')}</div></nav>

@@ -356,8 +356,11 @@ export function apiRoutes(db: Db, sap: SapProvider) {
         const result = await enviarASAP(db, sap, req.user!, ids);
         res.json(result);
       } catch (e) {
-        if (e instanceof SapUpstreamUnavailable) {
-          return res.status(503).json({ error: e.message, code: "SapUpstreamUnavailable" });
+        if (e instanceof GatewayError || e instanceof SapUpstreamUnavailable) {
+          return res.status(e.status || 503).json({
+            error: e.message,
+            code: e instanceof GatewayError ? e.code : "SapUpstreamUnavailable",
+          });
         }
         throw e;
       }

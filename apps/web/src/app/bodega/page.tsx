@@ -34,13 +34,14 @@ export default function BodegaPage() {
   async function enviar() {
     try {
       const r = await api.enviarSap([...sel]);
-      setMsg(
-        `Enviado · ${
-          (r.documents || [])
-            .map((d) => `${d.tipoDocumento} ${d.docNum} · ${d.companyDb || d.empresa}`)
-            .join(" · ") || Object.values(r.docNums).join(", ")
-        }`,
-      );
+      const confirmados =
+        (r.documents || [])
+          .map((d) => `${d.tipoDocumento} ${d.sapDocNum || d.docNum} · ${d.companyDb || d.empresa}`)
+          .join(" · ") || Object.values(r.docNums).join(", ");
+      const pendientes = r.errores?.length
+        ? `Siguen en la lista: ${r.errores.join(" · ")}`
+        : "";
+      setMsg([confirmados && `Confirmado por SAP · ${confirmados}`, pendientes].filter(Boolean).join(" · "));
       setSel(new Set());
       await load();
     } catch (e) {
@@ -53,7 +54,7 @@ export default function BodegaPage() {
       <div>
         <h1 className="font-display text-2xl font-bold">Bodega → SAP</h1>
         <p className="text-sm text-muted">
-          Consolida solicitudes aprobadas y genera PurchaseRequests (mock o Service Layer).
+          Consolida solicitudes aprobadas. Solo salen de esta lista cuando SAP confirma la solicitud de pedido.
         </p>
       </div>
       <div className="grid gap-4 lg:grid-cols-2">

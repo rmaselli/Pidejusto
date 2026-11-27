@@ -5,7 +5,7 @@ import { Shell } from "@/components/shell";
 
 export const metadata: Metadata = {
   title: "PideJusto",
-  description: "Portal de solicitud de materiales · Grupo M.E.M.E.",
+  description: "Portal de solicitudes de insumos · Grupo M.E.M.E.",
 };
 
 export default function RootLayout({

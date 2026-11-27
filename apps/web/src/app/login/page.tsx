@@ -102,20 +102,19 @@ export default function LoginPage() {
     <div className="min-h-screen px-4 py-10">
       <div className="mx-auto max-w-3xl">
         <div className="mb-8 text-center">
-          <img
-            src="/logo-pidejusto.png"
-            alt="PideJusto"
-            width={112}
-            height={112}
-            className="mx-auto mb-4 h-28 w-28 rounded-[28px] shadow-md"
-          />
-          <div className="inline-block rounded-full bg-lima px-3 py-1 font-display text-sm font-bold text-brand-900">
+          <h1>
+            <img
+              src="/logo-pidejusto.png"
+              alt="PideJusto"
+              width={420}
+              height={129}
+              className="mx-auto h-auto w-full max-w-[24rem]"
+            />
+          </h1>
+          <div className="mt-5 inline-block rounded-full bg-lima px-3 py-1 font-display text-sm font-bold text-brand-900">
             Grupo M.E.M.E.
           </div>
-          <h1 className="mt-4 font-display text-4xl font-extrabold text-brand-900">
-            PideJusto
-          </h1>
-          <h2 className="mt-4 font-display text-2xl font-extrabold text-brand-900">Cada proceso cuenta - Solicitud de materiales</h2>
+          <h2 className="mt-4 font-display text-2xl font-extrabold text-brand-900">Cada proceso cuenta - Solicitud de Compra</h2>
           <p className="mx-auto mt-2 max-w-xl text-muted">
             Inicia sesión para continuar. El sistema identifica si eres{" "}
             <b>solicitante</b> (creas requerimientos) o <b>aprobador</b>{" "}

@@ -448,18 +448,16 @@ export function documentoSap(data: unknown): SapDocumento {
   };
 }
 
-/** POST PurchaseRequests. Artículos usan el endpoint de negocio; servicios, la entidad OData. */
+/** POST /api/v1/odata/PurchaseRequests. Crea la solicitud de pedido en SAP B1. */
 export async function postPurchaseRequest(
   company: string,
   body: Record<string, unknown>,
   idempotencyKey: string,
-  odata = false,
 ): Promise<SapDocumento> {
   if (!config.gateway.apiKey) {
     throw new GatewayError("Pasarela SAP sin API key", 503, "NOT_CONFIGURED");
   }
-  const path = odata ? "/api/v1/odata/PurchaseRequests" : "/api/v1/purchase-requests";
-  const data = await gatewayPost(path, company, idempotencyKey, 0, body);
+  const data = await gatewayPost("/api/v1/odata/PurchaseRequests", company, idempotencyKey, 0, body);
   const doc = documentoSap(data);
   if (!doc.docNum && !doc.docEntry) {
     throw new GatewayError("SAP no devolvió el número de solicitud de pedido", 502, "SAP_ERROR");

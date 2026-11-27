@@ -141,6 +141,7 @@ export const api = {
         sapDocNum: string;
         companyDb: string;
       }[];
+      errores?: string[];
     }>("/api/bodega/enviar-sap", { method: "POST", body: JSON.stringify({ ids }) }),
   postLines: () =>
     request<{ items: { id: number; docNum: string; payload: unknown }[] }>(
