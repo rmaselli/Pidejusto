@@ -8,7 +8,6 @@ import { Badge, Card } from "@/components/ui/card";
 import {
   api,
   type Articulo,
-  type Bodega,
   type CategoriaCuenta,
   type PrecioCompra,
   type PreviewLine,
@@ -94,7 +93,7 @@ export default function SolicitarPage() {
   const [comentario, setComentario] = useState("");
   const [empresaSel, setEmpresaSel] = useState("");
   const [empresas, setEmpresas] = useState<{ codigo: string; nombreAnexo: string }[]>([]);
-  const [bodegas, setBodegas] = useState<Bodega[]>([]);
+  const [bodegas, setBodegas] = useState<{ codigo: string; nombre: string }[]>([]);
   const [tipos, setTipos] = useState<TipoDocumento[]>([]);
   const [bodega, setBodega] = useState("");
   const [tipo, setTipo] = useState("SC");
@@ -126,18 +125,49 @@ export default function SolicitarPage() {
 
   useEffect(() => {
     if (!empresa) return;
-    void api.bodegas(empresa).then((r) => {
-      const activas = r.bodegas.filter((b) => b.activo);
-      setBodegas(activas);
+    let cancel = false;
+    const aplicar = (opciones: { codigo: string; nombre: string }[]) => {
+      if (cancel) return;
+      setBodegas(opciones);
       setBodega((cur) =>
-        activas.some((b) => b.codigo === cur) ? cur : activas[0]?.codigo || "",
+        opciones.some((b) => b.codigo === cur) ? cur : opciones[0]?.codigo || "",
       );
-    });
+    };
+    if (clase === "articulo") {
+      void api
+        .warehouses(empresa)
+        .then((r) =>
+          aplicar(r.warehouses.map((w) => ({ codigo: w.code, nombre: w.name }))),
+        )
+        .catch(async (e) => {
+          const local = await api.bodegas(empresa).catch(() => null);
+          if (cancel) return;
+          if (local) {
+            aplicar(
+              local.bodegas
+                .filter((b) => b.activo)
+                .map((b) => ({ codigo: b.codigo, nombre: b.nombre })),
+            );
+          }
+          setMsg((e as Error).message);
+        });
+    } else {
+      void api.bodegas(empresa).then((r) => {
+        aplicar(
+          r.bodegas
+            .filter((b) => b.activo)
+            .map((b) => ({ codigo: b.codigo, nombre: b.nombre })),
+        );
+      });
+    }
     setCart([]);
     setSelected(null);
     setSvc(EMPTY_SVC);
     elegidos.current = {};
-  }, [empresa]);
+    return () => {
+      cancel = true;
+    };
+  }, [empresa, clase]);
 
   useEffect(() => {
     if (clase !== "servicio" || !empresa) return;

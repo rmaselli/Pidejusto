@@ -70,6 +70,7 @@ export async function resolveTransaccion(
   empresa: string,
   bodegaCodigo?: string,
   tipoCodigo?: string,
+  opciones?: { bodegaSap?: boolean },
 ) {
   const tipo = (tipoCodigo || "SC").trim();
   const [tipoRow] = await db
@@ -81,12 +82,31 @@ export async function resolveTransaccion(
     throw httpError(`Tipo de documento ${tipo} no está registrado`, 400);
   }
 
+  const codigoPedido = (bodegaCodigo || "").trim();
+  if (opciones?.bodegaSap && codigoPedido) {
+    const [empSap] = await db
+      .select()
+      .from(empresas)
+      .where(eq(empresas.codigo, empresa))
+      .limit(1);
+    if (!empSap || !empSap.activo) {
+      throw httpError(`Empresa ${empresa} no está registrada`, 400);
+    }
+    return {
+      tipo,
+      bodega: codigoPedido.slice(0, 32),
+      warehouseCode: codigoPedido.slice(0, 8),
+      companyDb: empSap.companyDb,
+      objetoSap: tipoRow.objetoSap,
+    };
+  }
+
   const bodegasEmp = await db
     .select()
     .from(bodegas)
     .where(and(eq(bodegas.empresa, empresa), eq(bodegas.activo, true)));
-  const codigo = (bodegaCodigo || "").trim() || bodegasEmp[0]?.codigo || "";
-  const bod = bodegasEmp.find((b) => b.codigo === codigo);
+  const codigo = codigoPedido || bodegasEmp[0]?.codigo || "";
+  const bod = bodegasEmp.find((b) => b.codigo === codigo || b.warehouseCode === codigo);
   if (!bod) {
     throw httpError(
       `Bodega ${codigo || "(vacía)"} no está registrada para ${empresa}`,

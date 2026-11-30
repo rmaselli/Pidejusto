@@ -14,6 +14,7 @@ import {
   existencias,
   consumoTrimestral,
   tiposDocumento,
+  users,
 } from "@pidejusto/db";
 import {
   abiertasQty,
@@ -56,7 +57,10 @@ import type { SapProvider } from "../sap/index.js";
 import { config } from "../config.js";
 import {
   GatewayError,
+  buscarOrdenesDePedidos,
   gatewayCompanyFor,
+  cuentaSapParaEnvio,
+  listWarehousesGateway,
   getOrdenCompraDePedido,
   getPurchaseRequest,
   postPurchaseRequest,
@@ -356,11 +360,21 @@ export async function createSolicitud(
       status: 400,
     });
   }
+  const codigoBodega = String(body.bodegaCodigo || "").trim();
+  let bodegaSap = false;
+  if (clase === "articulo" && config.gateway.apiKey) {
+    const almacenes = await listWarehousesGateway(gatewayCompanyFor(empresa));
+    if (!almacenes.some((w) => w.WarehouseCode === codigoBodega)) {
+      throw bad("Seleccione una bodega de SAP");
+    }
+    bodegaSap = true;
+  }
   const docMeta = await resolveTransaccion(
     db,
     empresa,
-    body.bodegaCodigo,
+    codigoBodega,
     body.tipoDocumento,
+    { bodegaSap },
   );
   const built: LineaSolicitud[] = [];
   for (const l of body.lines) {
@@ -780,6 +794,9 @@ export async function enviarASAP(
       docNum: r.docNum || "",
       companyDb: r.companyDb || "",
       sapIdempotencyKey: r.sapIdempotencyKey || "",
+      solicitanteId: r.solicitanteId,
+      estado: r.estado,
+      bit: r.bit,
       requiredDate: r.requiredDate,
       lines: r.lines.map((l) => ({
         ...l,
@@ -881,6 +898,17 @@ export async function enviarASAP(
         .filter(Boolean)
         .sort()[0] || hoyGuatemala();
     const company = gatewayCompanyFor(head.Empresa);
+    const quienes = await quienesEnSap(
+      db,
+      origenes
+        .map((id) => porId.get(id))
+        .filter((r): r is NonNullable<typeof r> => !!r),
+      user,
+    );
+    const cuentas = await cuentasParaSap(
+      company,
+      group.map((row) => row.AccountCode),
+    );
     const body = documentoPurchaseRequest({
       servicio,
       docDate: head.DocDate || hoyGuatemala(),
@@ -888,12 +916,17 @@ export async function enviarASAP(
       comments: `Consolidado bodega · ${origenes.join(", ")}`,
       externalRef: origenes.join(","),
       warehouse,
+      dominio: quienes.dominio,
+      autorizacion: quienes.autorizacion,
       lines: group.map((row) => ({
         code: row.ItemCode,
         name: row.ItemDescription,
         qty: row.Quantity,
         price: row.UnitPrice_Q,
-        ct: imputacionDeFila(row),
+        ct: {
+          ...imputacionDeFila(row),
+          cta: cuentas.get(String(row.AccountCode || "").trim()) || row.AccountCode,
+        },
       })),
     });
 
@@ -1013,6 +1046,16 @@ function hoyGuatemala() {
   return new Date().toLocaleDateString("en-CA", { timeZone: "America/Guatemala" });
 }
 
+async function cuentasParaSap(company: string, codigos: string[]) {
+  const mapa = new Map<string, string>();
+  for (const codigo of codigos) {
+    const texto = String(codigo || "").trim();
+    if (!texto || mapa.has(texto)) continue;
+    mapa.set(texto, await cuentaSapParaEnvio(company, texto));
+  }
+  return mapa;
+}
+
 function camposLinea(ct: ContableImputacion) {
   const par = (key: string, value: string) => {
     const texto = String(value || "").trim();
@@ -1050,6 +1093,50 @@ function textoLibre(l: { just?: string; ct: ContableImputacion }) {
  * Documento de SAP B1 Service Layer: entidad PurchaseRequests.
  * En la cabecera la fecha requerida se llama RequriedDate (así está en SAP).
  */
+function usuarioDominio(email?: string | null) {
+  const local = String(email || "").trim().toLowerCase().split("@")[0];
+  return local.slice(0, 100);
+}
+
+function textoSap(valores: string[]) {
+  return [...new Set(valores.map((v) => v.trim()).filter(Boolean))].join(", ").slice(0, 100);
+}
+
+/** Usuario de dominio del solicitante y nombre de quien autorizó en PideJusto. */
+async function quienesEnSap(
+  db: Db,
+  origenes: {
+    solicitanteId: string;
+    estado: string;
+    bit: { accion: string; user: string }[];
+  }[],
+  actual: UserInfo,
+) {
+  const ids = [...new Set(origenes.map((o) => o.solicitanteId).filter(Boolean))];
+  const cuentas = ids.length
+    ? await db
+        .select({ id: users.id, email: users.email })
+        .from(users)
+        .where(inArray(users.id, ids))
+    : [];
+  const correo = new Map(cuentas.map((c) => [c.id, c.email]));
+  const dominio = textoSap(origenes.map((o) => usuarioDominio(correo.get(o.solicitanteId))));
+  const autorizacion = textoSap(
+    origenes.flatMap((o) => {
+      const deBitacora = o.bit
+        .filter((b) => b.accion.startsWith("Aprobó"))
+        .map((b) => b.user);
+      const autorizaAhora =
+        o.estado.startsWith("Pendiente") &&
+        (actual.rol === "Admin" || actual.rol.startsWith("Aprobador"))
+          ? [actual.nombre]
+          : [];
+      return [...deBitacora, ...autorizaAhora];
+    }),
+  );
+  return { dominio, autorizacion };
+}
+
 function documentoPurchaseRequest(input: {
   servicio: boolean;
   docDate: string;
@@ -1057,6 +1144,8 @@ function documentoPurchaseRequest(input: {
   comments: string;
   externalRef: string;
   warehouse: string;
+  dominio?: string;
+  autorizacion?: string;
   lines: { code: string; name: string; qty: number; price: number; just?: string; ct: ContableImputacion }[];
 }): Record<string, unknown> {
   return {
@@ -1064,6 +1153,9 @@ function documentoPurchaseRequest(input: {
     DocDate: input.docDate,
     DocDueDate: input.requiredDate,
     RequriedDate: input.requiredDate,
+    // ...(input.dominio ? { U_usuario: input.dominio } : {}),
+    // ...(input.dominio ? { U_solicitado: input.dominio } : {}),
+    // ...(input.autorizacion ? { U_AUTORIZACION: input.autorizacion } : {}),
     Comments: input.comments.slice(0, 254),
     NumAtCard: input.externalRef.slice(0, 100),
     DocumentLines: input.lines.map((l) => {
@@ -1132,6 +1224,15 @@ export async function enviarSolicitudSap(db: Db, user: UserInfo, id: string) {
     .map((s) => String(s || "").trim())
     .filter(Boolean)
     .join(" · ");
+  const quienes = await quienesEnSap(
+    db,
+    [{ solicitanteId: req.solicitanteId, estado, bit: req.bit }],
+    user,
+  );
+  const cuentas = await cuentasParaSap(
+    company,
+    req.lines.map((l) => String(l.ct?.cta || "")),
+  );
   const body = documentoPurchaseRequest({
     servicio,
     docDate: hoyGuatemala(),
@@ -1139,13 +1240,18 @@ export async function enviarSolicitudSap(db: Db, user: UserInfo, id: string) {
     comments,
     externalRef: req.id,
     warehouse,
+    dominio: quienes.dominio,
+    autorizacion: quienes.autorizacion,
     lines: req.lines.map((l) => ({
       code: l.code,
       name: l.name,
       qty: l.qty,
       price: l.price,
       just: l.just,
-      ct: l.ct as ContableImputacion,
+      ct: {
+        ...(l.ct as ContableImputacion),
+        cta: cuentas.get(String(l.ct?.cta || "").trim()) || String(l.ct?.cta || ""),
+      },
     })),
   });
 
@@ -1220,10 +1326,82 @@ export async function consultarSolicitudSap(db: Db, id: string) {
       ordenCompraNum: orden?.docNum || req.ordenCompraNum || null,
       ordenCompraFecha: orden?.docDate || req.ordenCompraFecha || null,
       ordenCompraHora: orden?.docTime || req.ordenCompraHora || null,
+      ordenCompraUsuario: orden?.creador || req.ordenCompraUsuario || null,
     })
     .where(eq(solicitudes.id, id));
 
   return getSolicitud(db, id);
+}
+
+/** Consulta en SAP solo las solicitudes visibles que aún no tienen orden de compra. */
+export async function consultarOrdenesPendientes(db: Db, user: UserInfo) {
+  const visibles = await listSolicitudes(db, user);
+  const pendientes = visibles.filter(
+    (r) => (r.sapDocEntry || r.sapDocNum) && !String(r.ordenCompraNum || "").trim(),
+  );
+  if (!pendientes.length) return { consultadas: 0, actualizadas: 0, aviso: "" };
+
+  for (const r of pendientes) {
+    if (r.sapDocEntry) continue;
+    const pedido = await getPurchaseRequest(gatewayCompanyFor(r.empresa), {
+      docNum: r.sapDocNum,
+    });
+    if (!pedido?.docEntry) continue;
+    r.sapDocEntry = pedido.docEntry;
+    await db
+      .update(solicitudes)
+      .set({
+        sapDocEntry: pedido.docEntry,
+        sapDocNum: pedido.docNum || r.sapDocNum,
+        sapDocDate: pedido.docDate || r.sapDocDate,
+        sapDocTime: pedido.docTime || r.sapDocTime,
+      })
+      .where(eq(solicitudes.id, r.id));
+  }
+
+  const grupos = new Map<string, typeof pendientes>();
+  for (const r of pendientes) {
+    if (!r.sapDocEntry) continue;
+    const company = gatewayCompanyFor(r.empresa);
+    const list = grupos.get(company) || [];
+    list.push(r);
+    grupos.set(company, list);
+  }
+
+  let actualizadas = 0;
+  const avisos: string[] = [];
+  for (const [company, rows] of grupos) {
+    const desde = rows
+      .map((r) => String(r.sapDocDate || "").slice(0, 10))
+      .filter((fecha) => /^\d{4}-\d{2}-\d{2}$/.test(fecha))
+      .sort()[0];
+    const { ordenes, aviso } = await buscarOrdenesDePedidos(
+      company,
+      rows.map((r) => r.sapDocEntry || 0),
+      desde,
+    );
+    if (aviso) avisos.push(aviso);
+    for (const r of rows) {
+      const orden = ordenes.find((o) => o.baseEntries.includes(r.sapDocEntry || 0));
+      if (!orden?.docNum) continue;
+      await db
+        .update(solicitudes)
+        .set({
+          ordenCompraNum: orden.docNum,
+          ordenCompraFecha: orden.docDate || null,
+          ordenCompraHora: orden.docTime || null,
+          ordenCompraUsuario: orden.creador || null,
+        })
+        .where(eq(solicitudes.id, r.id));
+      actualizadas += 1;
+    }
+  }
+
+  return {
+    consultadas: pendientes.length,
+    actualizadas,
+    aviso: [...new Set(avisos)].join(" "),
+  };
 }
 
 export async function metricas(db: Db) {

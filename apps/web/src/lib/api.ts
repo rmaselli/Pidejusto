@@ -64,6 +64,10 @@ export const api = {
     }),
   logout: () =>
     request<{ ok: boolean; logoutUrl?: string }>("/auth/logout", { method: "POST" }),
+  warehouses: (empresa: string) =>
+    request<{ warehouses: { code: string; name: string }[]; company?: string }>(
+      `/api/catalog/warehouses?empresa=${encodeURIComponent(empresa)}`,
+    ),
   articulos: (empresa: string, q?: string) =>
     request<{ items: Articulo[]; source?: "sap" | "local"; company?: string }>(
       `/api/catalog/articulos?empresa=${encodeURIComponent(empresa)}${q ? `&q=${encodeURIComponent(q)}` : ""}`,
@@ -128,6 +132,11 @@ export const api = {
   enviarSolicitudSap: (id: string) =>
     request<Solicitud>(`/api/solicitudes/${id}/enviar-sap`, { method: "POST", body: "{}" }),
   seguimientoSap: (id: string) => request<Solicitud>(`/api/solicitudes/${id}/sap`),
+  consultarOrdenesPendientes: () =>
+    request<{ consultadas: number; actualizadas: number; aviso: string }>(
+      "/api/seguimiento/ordenes-pendientes",
+      { method: "POST", body: "{}" },
+    ),
   aprobadas: () => request<{ items: Solicitud[] }>("/api/bodega/aprobadas"),
   enviarSap: (ids: string[]) =>
     request<{
@@ -393,6 +402,7 @@ export type SolicitudListItem = {
   ordenCompraNum?: string | null;
   ordenCompraFecha?: string | null;
   ordenCompraHora?: string | null;
+  ordenCompraUsuario?: string | null;
   companyDb?: string;
   solicitanteNombre: string;
   estado: string;

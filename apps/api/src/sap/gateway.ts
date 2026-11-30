@@ -44,15 +44,18 @@ export async function searchItemsGateway(
     "$orderby=ItemCode",
     `$top=${Math.min(Math.max(top, 1), 100)}`,
   ];
+  const soloArticulos = "ItemType eq 'I'";
   const term = q.trim().toLocaleUpperCase("es").replace(/'/g, "''").slice(0, 40);
   if (term) {
     // substringof es el "contiene" de OData 3, el protocolo que cita la referencia.
     // startswith es el ejemplo publicado para Items.
     params.push(
       `$filter=${encodeURIComponent(
-        `startswith(ItemCode,'${term}') or substringof('${term}',ItemCode) or substringof('${term}',ItemName) or substringof('${term}',ForeignName)`,
+        `(startswith(ItemCode,'${term}') or substringof('${term}',ItemCode) or substringof('${term}',ItemName) or substringof('${term}',ForeignName)) and ${soloArticulos}`,
       )}`,
     );
+  } else {
+    params.push(`$filter=${encodeURIComponent(soloArticulos)}`);
   }
 
   const path = `/api/v1/odata/Items?${params.join("&")}`;
@@ -65,7 +68,7 @@ export async function searchItemsGateway(
       "$select=ItemCode,ItemName,ForeignName",
       "$orderby=ItemCode",
       `$top=${Math.min(Math.max(top, 1), 100)}`,
-      `$filter=${encodeURIComponent(`startswith(ItemCode,'${term}') or startswith(ItemName,'${term}')`)}`,
+      `$filter=${encodeURIComponent(`(startswith(ItemCode,'${term}') or startswith(ItemName,'${term}')) and ${soloArticulos}`)}`,
     ];
     data = await gatewayGet(`/api/v1/odata/Items?${simple.join("&")}`, companyCode);
   }
@@ -77,6 +80,52 @@ export async function searchItemsGateway(
       ForeignName: String(row.ForeignName || "").trim(),
     }))
     .filter((row) => row.ItemCode);
+}
+
+export type SapWarehouse = {
+  WarehouseCode: string;
+  WarehouseName: string;
+};
+
+/** Almacenes activos de la empresa. GET /api/v1/odata/Warehouses. */
+export async function listWarehousesGateway(company: string): Promise<SapWarehouse[]> {
+  if (!config.gateway.apiKey) {
+    throw new GatewayError("Pasarela SAP sin API key", 503, "NOT_CONFIGURED");
+  }
+  const companyCode = company.trim();
+  if (!companyCode) {
+    throw new GatewayError("Indique la empresa SAP (X-Company)", 400, "COMPANY_REQUIRED");
+  }
+  const base = [
+    "$select=WarehouseCode,WarehouseName",
+    "$orderby=WarehouseCode",
+    "$top=200",
+  ];
+  let data: unknown;
+  try {
+    data = await gatewayGet(
+      `/api/v1/odata/Warehouses?${[...base, `$filter=${encodeURIComponent("Inactive eq 'tNO'")}`].join("&")}`,
+      companyCode,
+    );
+  } catch (e) {
+    if (!(e instanceof GatewayError) || e.code !== "BAD_REQUEST") throw e;
+    data = await gatewayGet(
+      `/api/v1/odata/Warehouses?${["$select=WarehouseCode,WarehouseName,Inactive", "$orderby=WarehouseCode", "$top=200"].join("&")}`,
+      companyCode,
+    );
+  }
+  return readValue(data)
+    .filter((row) => !esInactivo(row.Inactive))
+    .map((row) => ({
+      WarehouseCode: String(row.WarehouseCode || "").trim(),
+      WarehouseName: String(row.WarehouseName || "").trim(),
+    }))
+    .filter((row) => row.WarehouseCode);
+}
+
+function esInactivo(value: unknown) {
+  const s = String(value ?? "").trim().toUpperCase();
+  return s === "TYES" || s === "Y" || s === "TRUE";
 }
 
 /** Busca cuentas activas por código o nombre. Una sola página: no recorre el catálogo. */
@@ -131,6 +180,27 @@ export async function searchCuentasGateway(company: string, q: string): Promise<
       formato: String(r.FormatCode || "").trim() || undefined,
     }))
     .filter((r) => r.code && !padres.has(r.code));
+}
+
+/**
+ * AccountCode de SAP es el Code interno (_SYS…), no el número visible del catálogo.
+ * Si la solicitud guardó 61302804, aquí se cambia por la cuenta cuyo FormatCode empieza así.
+ */
+export async function cuentaSapParaEnvio(company: string, cta: string): Promise<string> {
+  const texto = cta.trim();
+  if (!texto) return "";
+  let rows: SapOpcion[] = [];
+  try {
+    rows = await searchCuentasGateway(company, texto);
+  } catch {
+    return texto;
+  }
+  const exacto = rows.find((r) => r.code === texto || r.formato === texto);
+  if (exacto) return exacto.code;
+  const porFormato = rows.filter((r) => (r.formato || "").startsWith(texto));
+  if (porFormato.length === 1) return porFormato[0].code;
+  if (rows.length === 1) return rows[0].code;
+  return texto;
 }
 
 const serviceCache = new Map<string, { at: number; rows: Record<string, unknown>[] }>();
@@ -406,6 +476,15 @@ export type SapDocumento = {
   docNum: string;
   docDate: string;
   docTime: string;
+  /** Usuario de SAP que creó el documento, si la consulta lo trajo. */
+  creador?: string;
+};
+
+export type SapOrden = SapDocumento & {
+  userSign: number | null;
+  /** DocEntry de las solicitudes de pedido de las que sale esta orden. */
+  baseEntries: number[];
+  creador: string;
 };
 
 function asRecord(data: unknown): Record<string, unknown> {
@@ -493,6 +572,123 @@ export async function getPurchaseRequest(
   return row ? documentoSap(row) : null;
 }
 
+const PR_BASE_TYPE = 1470000113;
+const ORDENES_RECIENTES = 40;
+
+function userSignDe(row: Record<string, unknown>) {
+  const n = Number(row.UserSign ?? row.userSign);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function ordenDesdeFila(row: Record<string, unknown>, baseEntries: number[]): SapOrden {
+  return {
+    ...documentoSap(row),
+    userSign: userSignDe(row),
+    baseEntries,
+    creador: "",
+  };
+}
+
+async function nombresDeUsuarios(company: string, ids: number[]) {
+  const unicos = [...new Set(ids.filter((id) => id > 0))];
+  const map = new Map<number, string>();
+  if (!unicos.length) return { map, aviso: "" };
+  const filter = unicos.map((id) => `InternalKey eq ${id}`).join(" or ");
+  try {
+    const data = await gatewayGet(
+      `/api/v1/odata/Users?$select=InternalKey,UserCode,UserName&$filter=${encodeURIComponent(filter)}&$top=${unicos.length}`,
+      company,
+    );
+    for (const row of readValue(data)) {
+      const key = Number(row.InternalKey ?? row.internalKey);
+      const name = String(row.UserName || row.UserCode || "").trim();
+      if (key > 0 && name) map.set(key, name);
+    }
+    return { map, aviso: "" };
+  } catch (e) {
+    if (!(e instanceof GatewayError) || !esFalta(e)) throw e;
+    return {
+      map,
+      aviso: "SAP no permitió leer el usuario que creó la orden de compra.",
+    };
+  }
+}
+
+/** Líneas de la orden que salen de una solicitud de pedido. */
+function baseEntriesDeOrden(row: Record<string, unknown>) {
+  const lines = row.DocumentLines ?? row.documentLines;
+  if (!Array.isArray(lines)) return [];
+  const entries: number[] = [];
+  for (const line of lines) {
+    if (!line || typeof line !== "object") continue;
+    const rec = line as Record<string, unknown>;
+    const type = Number(rec.BaseType ?? rec.baseType);
+    const entry = Number(rec.BaseEntry ?? rec.baseEntry);
+    if (type === PR_BASE_TYPE && Number.isFinite(entry) && entry > 0) entries.push(entry);
+  }
+  return entries;
+}
+
+/** DocEntry de órdenes recientes. El filtro solo usa campos de cabecera. */
+async function clavesOrdenes(company: string, since: string) {
+  const filter = /^\d{4}-\d{2}-\d{2}$/.test(since)
+    ? `&$filter=${encodeURIComponent(`DocDate ge '${since}'`)}`
+    : "";
+  const data = await gatewayGet(
+    `/api/v1/odata/PurchaseOrders?$select=DocEntry&$orderby=DocEntry desc&$top=${ORDENES_RECIENTES}${filter}`,
+    company,
+  );
+  return readValue(data)
+    .map((row) => Number(row.DocEntry ?? row.docEntry))
+    .filter((entry) => Number.isFinite(entry) && entry > 0);
+}
+
+/** GET PurchaseOrders(DocEntry): encabezado y DocumentLines, sin filtrar líneas en SAP. */
+async function ordenCompleta(company: string, poEntry: number) {
+  const data = await gatewayGet(`/api/v1/odata/PurchaseOrders(${poEntry})`, company);
+  const row = asRecord(data);
+  const entry = Number(row.DocEntry ?? row.docEntry);
+  return Number.isFinite(entry) && entry > 0 ? row : null;
+}
+
+/**
+ * Órdenes de compra ligadas a solicitudes de pedido (BaseType 1470000113).
+ * Esta versión de SAP no filtra DocumentLines en el query. Se baja la orden
+ * completa y las líneas se revisan aquí.
+ */
+export async function buscarOrdenesDePedidos(
+  company: string,
+  docEntries: number[],
+  since = "",
+) {
+  if (!config.gateway.apiKey) {
+    throw new GatewayError("Pasarela SAP sin API key", 503, "NOT_CONFIGURED");
+  }
+  const pending = new Set(docEntries.filter((n) => n > 0));
+  const found: SapOrden[] = [];
+  if (!pending.size) return { ordenes: found, aviso: "" };
+
+  const claves = await clavesOrdenes(company, since);
+  for (const poEntry of claves) {
+    if (!pending.size) break;
+    const orden = await ordenCompleta(company, poEntry);
+    if (!orden) continue;
+    const bases = baseEntriesDeOrden(orden).filter((entry) => pending.has(entry));
+    if (!bases.length) continue;
+    for (const entry of bases) pending.delete(entry);
+    found.push(ordenDesdeFila(orden, bases));
+  }
+
+  const { map, aviso } = await nombresDeUsuarios(
+    company,
+    found.map((orden) => orden.userSign || 0),
+  );
+  for (const orden of found) {
+    if (orden.userSign) orden.creador = map.get(orden.userSign) || "";
+  }
+  return { ordenes: found, aviso };
+}
+
 /**
  * La orden de compra queda ligada en SAP por BaseType 1470000113 (solicitud de pedido)
  * y BaseEntry. PurchaseRequests no trae ese número.
@@ -500,20 +696,10 @@ export async function getPurchaseRequest(
 export async function getOrdenCompraDePedido(
   company: string,
   docEntry: number,
-): Promise<SapDocumento | null> {
-  if (!config.gateway.apiKey || !docEntry) return null;
-  const filter = `DocumentLines/any(l:l/BaseType eq 1470000113 and l/BaseEntry eq ${docEntry})`;
-  try {
-    const data = await gatewayGet(
-      `/api/v1/odata/PurchaseOrders?$select=DocEntry,DocNum,DocDate,DocTime,CreationDate&$filter=${encodeURIComponent(filter)}&$top=1`,
-      company,
-    );
-    const row = readValue(data)[0];
-    return row ? documentoSap(row) : null;
-  } catch (e) {
-    if (!(e instanceof GatewayError) || !esFalta(e)) throw e;
-    return null;
-  }
+): Promise<SapOrden | null> {
+  if (!docEntry) return null;
+  const { ordenes } = await buscarOrdenesDePedidos(company, [docEntry]);
+  return ordenes.find((orden) => orden.baseEntries.includes(docEntry)) || ordenes[0] || null;
 }
 
 function readRows(data: unknown): Record<string, unknown>[] {

@@ -212,6 +212,8 @@ export const solicitudes = pgTable("solicitudes", {
   ordenCompraNum: varchar("orden_compra_num", { length: 64 }),
   ordenCompraFecha: varchar("orden_compra_fecha", { length: 16 }),
   ordenCompraHora: varchar("orden_compra_hora", { length: 16 }),
+  /** Usuario de SAP que creó la orden de compra (UserName). */
+  ordenCompraUsuario: varchar("orden_compra_usuario", { length: 128 }),
   sapIdempotencyKey: varchar("sap_idempotency_key", { length: 64 }),
   companyDb: varchar("company_db", { length: 128 }).notNull().default(""),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),

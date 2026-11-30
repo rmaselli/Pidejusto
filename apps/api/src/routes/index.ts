@@ -22,6 +22,7 @@ import { SapUpstreamUnavailable } from "../sap/index.js";
 import {
   GatewayError,
   gatewayCompanyFor,
+  listWarehousesGateway,
   loadServicioMaestros,
   searchCuentasGateway,
   searchDimensionGateway,
@@ -42,6 +43,7 @@ import {
 } from "../services/catalog.js";
 import {
   aprobarSolicitud,
+  consultarOrdenesPendientes,
   consultarSolicitudSap,
   createSolicitud,
   enviarASAP,
@@ -136,6 +138,27 @@ export function apiRoutes(db: Db, sap: SapProvider) {
       );
       if (!detail) return res.status(404).json({ error: "No encontrado" });
       res.json(detail);
+    }),
+  );
+
+  r.get(
+    "/catalog/warehouses",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      if (!sapGatewayConfigured()) {
+        return res.status(503).json({ error: "Pasarela SAP sin API key" });
+      }
+      const empresa = String(req.query.empresa || req.user!.emp || "").trim();
+      if (!empresa) return res.status(400).json({ error: "Indique la empresa" });
+      const company = gatewayCompanyFor(empresa);
+      const rows = await listWarehousesGateway(company);
+      res.json({
+        company,
+        warehouses: rows.map((w) => ({
+          code: w.WarehouseCode,
+          name: w.WarehouseName || w.WarehouseCode,
+        })),
+      });
     }),
   );
 
@@ -302,6 +325,21 @@ export function apiRoutes(db: Db, sap: SapProvider) {
       } catch (e) {
         if (e instanceof GatewayError || e instanceof SapUpstreamUnavailable) {
           return res.status(e.status || 503).json({ error: e.message, code: e instanceof GatewayError ? e.code : "SapUpstreamUnavailable" });
+        }
+        throw e;
+      }
+    }),
+  );
+
+  r.post(
+    "/seguimiento/ordenes-pendientes",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      try {
+        res.json(await consultarOrdenesPendientes(db, req.user!));
+      } catch (e) {
+        if (e instanceof GatewayError) {
+          return res.status(e.status || 502).json({ error: e.message, code: e.code });
         }
         throw e;
       }
