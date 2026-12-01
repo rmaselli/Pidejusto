@@ -23,6 +23,7 @@ import {
   GatewayError,
   gatewayCompanyFor,
   listWarehousesGateway,
+  warehousesDeArticulo,
   loadServicioMaestros,
   searchCuentasGateway,
   searchDimensionGateway,
@@ -138,6 +139,25 @@ export function apiRoutes(db: Db, sap: SapProvider) {
       );
       if (!detail) return res.status(404).json({ error: "No encontrado" });
       res.json(detail);
+    }),
+  );
+
+  r.get(
+    "/catalog/articulos/:empresa/:code/bodegas",
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      if (!sapGatewayConfigured()) {
+        return res.status(503).json({ error: "Pasarela SAP sin API key" });
+      }
+      const company = gatewayCompanyFor(req.params.empresa);
+      const rows = await warehousesDeArticulo(company, req.params.code);
+      res.json({
+        company,
+        warehouses: rows.map((w) => ({
+          code: w.WarehouseCode,
+          name: w.WarehouseName || w.WarehouseCode,
+        })),
+      });
     }),
   );
 

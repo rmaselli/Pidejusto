@@ -123,6 +123,57 @@ export async function listWarehousesGateway(company: string): Promise<SapWarehou
     .filter((row) => row.WarehouseCode);
 }
 
+/** Bodegas en las que está dado de alta el artículo. */
+export async function warehousesDeArticulo(
+  company: string,
+  itemCode: string,
+): Promise<SapWarehouse[]> {
+  if (!config.gateway.apiKey) {
+    throw new GatewayError("Pasarela SAP sin API key", 503, "NOT_CONFIGURED");
+  }
+  const companyCode = company.trim();
+  const code = itemCode.trim().replace(/'/g, "''");
+  if (!companyCode) {
+    throw new GatewayError("Indique la empresa SAP (X-Company)", 400, "COMPANY_REQUIRED");
+  }
+  if (!code) throw new GatewayError("Indique el artículo", 400, "BAD_REQUEST");
+
+  const key = `/api/v1/odata/Items('${encodeURIComponent(code)}')`;
+  let data: unknown;
+  try {
+    data = await gatewayGet(
+      `${key}?$select=ItemCode,ItemWarehouseInfoCollection`,
+      companyCode,
+    );
+  } catch (e) {
+    if (!(e instanceof GatewayError) || e.code !== "BAD_REQUEST") throw e;
+    data = await gatewayGet(
+      `${key}?$select=ItemCode&$expand=ItemWarehouseInfoCollection`,
+      companyCode,
+    );
+  }
+  const row = asRecord(data);
+  const lineas = Array.isArray(row.ItemWarehouseInfoCollection)
+    ? row.ItemWarehouseInfoCollection.map((line) => asRecord(line))
+    : [];
+  const conCodigo = lineas.filter((line) => String(line.WarehouseCode || "").trim());
+  const abiertas = conCodigo.filter((line) => !esInactivo(line.Locked));
+  const uso = abiertas.length ? abiertas : conCodigo;
+  const codigos = [...new Set(uso.map((line) => String(line.WarehouseCode).trim()))];
+
+  let nombres = new Map<string, string>();
+  try {
+    const catalogo = await listWarehousesGateway(companyCode);
+    nombres = new Map(catalogo.map((w) => [w.WarehouseCode, w.WarehouseName]));
+  } catch {
+    /* El código de almacén alcanza si el catálogo de bodegas no responde. */
+  }
+  return codigos.map((warehouseCode) => ({
+    WarehouseCode: warehouseCode,
+    WarehouseName: nombres.get(warehouseCode) || warehouseCode,
+  }));
+}
+
 function esInactivo(value: unknown) {
   const s = String(value ?? "").trim().toUpperCase();
   return s === "TYES" || s === "Y" || s === "TRUE";

@@ -134,23 +134,10 @@ export default function SolicitarPage() {
       );
     };
     if (clase === "articulo") {
-      void api
-        .warehouses(empresa)
-        .then((r) =>
-          aplicar(r.warehouses.map((w) => ({ codigo: w.code, nombre: w.name }))),
-        )
-        .catch(async (e) => {
-          const local = await api.bodegas(empresa).catch(() => null);
-          if (cancel) return;
-          if (local) {
-            aplicar(
-              local.bodegas
-                .filter((b) => b.activo)
-                .map((b) => ({ codigo: b.codigo, nombre: b.nombre })),
-            );
-          }
-          setMsg((e as Error).message);
-        });
+      if (!cancel) {
+        setBodegas([]);
+        setBodega("");
+      }
     } else {
       void api.bodegas(empresa).then((r) => {
         aplicar(
@@ -184,6 +171,32 @@ export default function SolicitarPage() {
       cancel = true;
     };
   }, [clase, empresa]);
+
+  useEffect(() => {
+    if (clase !== "articulo" || !selected || !empresa) return;
+    let cancel = false;
+    setBodegas([]);
+    setBodega("");
+    void api
+      .bodegasDeArticulo(empresa, selected.itemCode)
+      .then((r) => {
+        if (cancel) return;
+        const opciones = r.warehouses.map((w) => ({ codigo: w.code, nombre: w.name }));
+        setBodegas(opciones);
+        setBodega(opciones[0]?.codigo || "");
+        setSapMsg(
+          opciones.length
+            ? `${opciones.length} bodega(s) de ${selected.itemCode}`
+            : `${selected.itemCode} no tiene bodegas en SAP`,
+        );
+      })
+      .catch((e) => {
+        if (!cancel) setMsg((e as Error).message);
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [selected, empresa, clase]);
 
   useEffect(() => {
     if (!selected || !user || !empresa || clase !== "articulo") return;
@@ -487,7 +500,14 @@ export default function SolicitarPage() {
                 className={fieldCls}
                 value={bodega}
                 onChange={(e) => setBodega(e.target.value)}
+                disabled={clase === "articulo" && !selected}
               >
+                {clase === "articulo" && !selected && (
+                  <option value="">Primero elija un artículo</option>
+                )}
+                {clase === "articulo" && selected && !bodegas.length && (
+                  <option value="">Buscando bodegas del artículo…</option>
+                )}
                 {bodegas.map((b) => (
                   <option key={b.codigo} value={b.codigo}>
                     {b.codigo} · {b.nombre}
@@ -511,7 +531,7 @@ export default function SolicitarPage() {
               <div className="mt-4 flex gap-2">
                 <input
                   className="flex-1 rounded-xl border border-line bg-card px-3 py-2 uppercase"
-                  placeholder="Buscar código, nombre o familia…"
+                  placeholder="Buscar artículo de inventario…"
                   value={q}
                   onChange={(e) => setQ(mayus(e.target.value))}
                   onKeyDown={(e) => {
@@ -531,7 +551,9 @@ export default function SolicitarPage() {
                 {items.map((a) => (
                   <button
                     key={a.itemCode}
-                    className="flex w-full items-start justify-between border-b border-line px-3 py-2 text-left hover:bg-soft"
+                    className={`flex w-full items-start justify-between border-b border-line px-3 py-2 text-left hover:bg-soft ${
+                      selected?.itemCode === a.itemCode ? "bg-soft" : ""
+                    }`}
                     onClick={() => {
                       setSelected(a);
                       setQty(1);

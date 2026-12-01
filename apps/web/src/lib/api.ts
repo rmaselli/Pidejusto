@@ -68,6 +68,10 @@ export const api = {
     request<{ warehouses: { code: string; name: string }[]; company?: string }>(
       `/api/catalog/warehouses?empresa=${encodeURIComponent(empresa)}`,
     ),
+  bodegasDeArticulo: (empresa: string, code: string) =>
+    request<{ warehouses: { code: string; name: string }[]; company?: string }>(
+      `/api/catalog/articulos/${encodeURIComponent(empresa)}/${encodeURIComponent(code)}/bodegas`,
+    ),
   articulos: (empresa: string, q?: string) =>
     request<{ items: Articulo[]; source?: "sap" | "local"; company?: string }>(
       `/api/catalog/articulos?empresa=${encodeURIComponent(empresa)}${q ? `&q=${encodeURIComponent(q)}` : ""}`,

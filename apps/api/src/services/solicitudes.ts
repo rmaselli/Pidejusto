@@ -60,7 +60,6 @@ import {
   buscarOrdenesDePedidos,
   gatewayCompanyFor,
   cuentaSapParaEnvio,
-  listWarehousesGateway,
   getOrdenCompraDePedido,
   getPurchaseRequest,
   postPurchaseRequest,
@@ -363,10 +362,7 @@ export async function createSolicitud(
   const codigoBodega = String(body.bodegaCodigo || "").trim();
   let bodegaSap = false;
   if (clase === "articulo" && config.gateway.apiKey) {
-    const almacenes = await listWarehousesGateway(gatewayCompanyFor(empresa));
-    if (!almacenes.some((w) => w.WarehouseCode === codigoBodega)) {
-      throw bad("Seleccione una bodega de SAP");
-    }
+    if (!codigoBodega) throw bad("Seleccione la bodega del artículo");
     bodegaSap = true;
   }
   const docMeta = await resolveTransaccion(
